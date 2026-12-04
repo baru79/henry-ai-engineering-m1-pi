@@ -23,6 +23,26 @@ class LLMFactory:
         return list(cls._REGISTRY.keys())
 
     @classmethod
+    def resolve_model(
+        cls,
+        provider_name: Optional[str] = None,
+        model: Optional[str] = None
+    ) -> str:
+        """
+        Resuelve el modelo efectivo sin instanciar el proveedor ni exigir API key.
+        Se usa antes de consultar la caché.
+        """
+        provider_key = (provider_name or settings.LLM_PROVIDER).lower().strip()
+        provider_cls = cls._REGISTRY.get(provider_key)
+        if not provider_cls:
+            valid_providers = ", ".join(cls._REGISTRY.keys())
+            raise ValueError(
+                f"Proveedor '{provider_key}' no soportado. "
+                f"Opciones disponibles: [{valid_providers}]."
+            )
+        return model or settings.LLM_MODEL or provider_cls.get_default_model()
+
+    @classmethod
     def create(
         cls,
         provider_name: Optional[str] = None,

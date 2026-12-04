@@ -10,7 +10,8 @@ class GroqProvider(LLMProvider):
     - 'openai/gpt-oss-safeguard-20b'
     """
 
-    def get_default_model(self) -> str:
+    @classmethod
+    def get_default_model(cls) -> str:
         return "openai/gpt-oss-120b"
 
     @property

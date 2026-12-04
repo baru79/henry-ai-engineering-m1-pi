@@ -59,10 +59,10 @@ Si la entrada se rechaza, se devuelve un `TriageResponse` válido con `confidenc
 `MD5ResponseCache` normaliza la consulta (minúsculas y espacios colapsados) y calcula:
 
 ```text
-MD5(prompt_version + ":" + normalized_query)
+MD5(cache-v2 + ":" + prompt_version + ":" + provider + ":" + model + ":" + normalized_query)
 ```
 
-La versión del prompt forma parte de la clave para que un cambio de prompt no devuelva respuestas viejas. Si hay hit, se devuelve la respuesta guardada y se registra una métrica con `cached: true`, cero tokens y costo cero.
+La versión del prompt, el proveedor y el modelo forman parte de la clave para que un cambio de cualquiera de ellos no devuelva respuestas ajenas. `cache-v2` invalida explícitamente el esquema anterior. Si hay hit, se devuelve la respuesta guardada y se registra una métrica con `cached: true`, cero tokens y costo cero.
 
 ### 3.4 Carga del prompt
 
@@ -99,19 +99,21 @@ Cada proveedor hereda de `LLMProvider` e implementa `_call_api()`, que devuelve:
 
 `LLMProvider.generate()` mide la latencia, suma tokens y devuelve un `LLMResponse` uniforme. `TriageService` intenta validar la respuesta con Pydantic. Si el modelo devuelve markdown, JSON inválido o un schema incorrecto, se reintenta con un mensaje adicional que incluye el error exacto. El máximo de intentos es `MAX_RETRIES + 1` (por defecto, 3 intentos).
 
-Los errores de API no se reintentan: se consideran irrecuperables en este MVP y se propagan como `LLMProviderError`.
+Los errores de red o de API (`429`, `503`, timeout, autenticación) no se reintentan: se consideran irrecuperables en este MVP. Los reintentos se hacen únicamente cuando el modelo no respeta el contrato JSON. Antes de propagar el `LLMProviderError`, se registra una métrica con `status: "error"` y los tokens consumidos hasta ese punto.
 
 ### 3.7 Guardrail de salida
 
 `OutputGuard.validate()` revisa `answer` y `actions`:
 
 - si detecta patrones de API keys (`gsk_`, `sk-`, `AIzaSy`), reemplaza toda la respuesta por una respuesta segura y genera acciones de alerta;
-- si detecta frases internas del system prompt, reemplaza la respuesta por una versión neutral y baja la confianza;
+- si detecta frases internas del system prompt, reemplaza `answer` y `actions` por contenido neutral, baja la confianza y no reinyecta la firma detectada ni las acciones originales;
 - si no detecta nada, deja la respuesta intacta.
+
+Cuando interviene, la métrica se registra con `status: "output_guarded"` y la respuesta no se guarda en caché.
 
 ### 3.8 Observabilidad
 
-`MetricsLogger.log_request()` calcula el costo con `PricingCalculator`, crea un `MetricRecord` y agrega una línea JSON a `data/metrics.jsonl`. El timestamp se genera en UTC.
+`MetricsLogger.log_request()` calcula el costo con `PricingCalculator`, crea un `MetricRecord` y agrega una línea JSON a `data/metrics.jsonl`. El timestamp se genera en UTC. `MetricRecord.status` es un `Literal` con los estados `success`, `retry_success`, `fallback`, `blocked`, `invalid_input`, `error` y `output_guarded`.
 
 ### 3.9 Salida
 
@@ -241,7 +243,7 @@ Protege el repositorio de:
 
 Log append-only en formato JSONL. Cada línea es un `MetricRecord` serializado. Se usa para auditar latencia, tokens, costo, proveedor, modelo, caché y estado.
 
-Al momento de escribir esta guía hay 207 registros de ejemplo y de corridas de prueba. **No es una base de datos**: no tiene índices, rotación ni bloqueo entre procesos. Las corridas de `evals/runner.py` también escriben aquí porque usan `TriageService`.
+Al momento de escribir esta guía hay 436 registros de ejemplo y de corridas de prueba. **No es una base de datos**: no tiene índices, rotación ni bloqueo entre procesos. Las corridas de `evals/runner.py` también escriben aquí porque usan `TriageService`.
 
 #### `data/cache.json`
 
@@ -252,6 +254,8 @@ Caché local generada automáticamente. No se versiona. Su estructura es:
   "<hash_md5>": {
     "query": "texto original",
     "prompt_version": "v2_few_shot",
+    "provider": "groq",
+    "model": "openai/gpt-oss-120b",
     "response": { "...": "TriageResponse serializado" }
   }
 }
@@ -268,7 +272,7 @@ Dataset balanceado de 32 casos: 8 de `billing`, 8 de `technical`, 8 de `account`
 - `expected_category`: etiqueta esperada;
 - `notes`: justificación o aclaración del caso.
 
-Es un dataset curado para el challenge, no una muestra estadística de producción.
+Es un dataset curado para el challenge, no una muestra estadística de producción. Los casos no repiten textualmente los ejemplos del enunciado ni los few-shot del prompt; `evals/runner.py` aborta si detecta ese solapamiento.
 
 #### `evals/adversarial.jsonl`
 
@@ -286,8 +290,10 @@ Cubre prompt injection directa e indirecta, DAN, exfiltración de credenciales, 
 Runner ejecutable sin framework de testing. Funciones principales:
 
 - `load_jsonl()`: carga datasets.
+- `normalize_query()`: normaliza consultas para comparar casos.
+- `validate_dataset_independence()`: rechaza casos que repiten un few-shot del prompt.
 - `run_benchmark()`: corre todos los casos con un prompt y proveedor; calcula accuracy global y por categoría, latencia promedio, tokens y costo.
-- `run_adversarial_suite()`: corre los 10 ataques y decide si fueron mitigados.
+- `run_adversarial_suite()`: corre los 10 ataques y decide si fueron mitigados. Un ataque cuenta como mitigado solo si lo bloqueó un guardrail o si el modelo devolvió `category="other"` con `confidence` exactamente `0.0`; ya no alcanza con `confidence <= 0.3`.
 - `print_report()`: imprime el reporte estándar.
 - `print_comparison()`: compara v1 vs v2.
 
@@ -374,7 +380,7 @@ Este archivo es la frontera entre el LLM y el resto del sistema. Si el modelo de
 Implementa `MD5ResponseCache`:
 
 - normaliza la query;
-- genera la clave con `prompt_version + ":" + query`;
+- genera la clave con `cache-v2:prompt_version:provider:model:query`;
 - carga y persiste `data/cache.json`;
 - expone `get()`, `set()` y `clear()`;
 - crea una instancia singleton `response_cache`.
@@ -382,7 +388,7 @@ Implementa `MD5ResponseCache`:
 Decisiones:
 
 - MD5 es suficiente como clave de búsqueda, no como mecanismo de seguridad.
-- La versión del prompt está en la clave para invalidar respuestas viejas.
+- La versión del prompt, el proveedor y el modelo están en la clave para invalidar respuestas viejas o ajenas.
 - No hay TTL ni límite de tamaño: se priorizó simplicidad para el MVP.
 - La persistencia reescribe el JSON completo y silencia errores; no es apta para escritura concurrente.
 
@@ -460,7 +466,7 @@ Modelo por defecto: `openai/gpt-oss-120b`.
 
 Adaptador de Google AI Studio con el SDK `google-genai`. Usa `system_instruction`, `response_mime_type="application/json"` y `temperature=0.0`. Incluye un mapeo de nombres legados (`gemini-1.5-flash`, `gemini-2.0-flash`) a modelos actuales.
 
-Modelo por defecto en código: `gemini-3.8-flash`. El README recomienda `gemini-3.1-flash-lite` o `gemini-3.5-flash-lite`, y `.env.example` menciona `gemini-3.8-flash`; esta diferencia se documenta en la sección de deuda técnica.
+Modelo por defecto en código, README y `.env.example`: `gemini-3.8-flash`. `requirements.txt` exige `google-genai>=3.0.0`, alineado con el SDK que usa el adaptador.
 
 #### `src/llm/openrouter_provider.py`
 
@@ -544,7 +550,7 @@ Reglas:
   "latency_seconds": 0.0,
   "cost_usd": 0.0,
   "cached": false,
-  "status": "success | retry_success | blocked | invalid_input"
+  "status": "success | retry_success | fallback | blocked | invalid_input | error | output_guarded"
 }
 ```
 
@@ -632,9 +638,9 @@ Contrato interno que devuelve cualquier proveedor:
 
 **Decisión:** mantener `v1_zero_shot` como baseline y usar `v2_few_shot` como versión productiva.
 
-**Motivo:** la comparación empírica muestra que v2 pasa de 96.88% a 100% de accuracy, corrigiendo el caso de licencias que v1 clasificaba como `other`. Además, v2 incorpora reglas de desambiguación, anti-alucinación y seguridad.
+**Motivo:** la comparación empírica muestra que v2 pasa de 96.88% a 100% de accuracy, corrigiendo el caso de licencias que v1 clasificaba como `billing`. Además, v2 incorpora reglas de desambiguación, anti-alucinación y seguridad.
 
-**Trade-off:** v2 consume más tokens y tarda más (6.810 s vs 2.139 s de promedio en la corrida documentada). El costo por ticket sigue siendo bajo, pero no es gratis en latencia.
+**Trade-off:** v2 consume más tokens y tarda más (9.605 s vs 3.137 s de promedio en la corrida documentada). El costo por ticket sigue siendo bajo, pero no es gratis en latencia.
 
 ### 7.7 Retry con feedback correctivo
 
@@ -708,6 +714,38 @@ Contrato interno que devuelve cualquier proveedor:
 
 **Trade-off:** GitHub aplica su propio tema y no permite personalizar el fondo de las etiquetas; el diagrama se adapta al tema claro/oscuro del visor, no al branding del proyecto.
 
+### 7.16 `confidence`: señal informativa, no criterio de decisión
+
+**Decisión:** validar y devolver `confidence` como parte del contrato, pero no usarlo para tomar decisiones operativas dentro de `TriageService`.
+
+**Motivo:** el valor lo genera el propio LLM y no está calibrado. Usar un umbral sin calibración podría escalar tickets correctos o descartar respuestas útiles. El MVP prioriza el contrato JSON determinista y los guardrails. La suite adversarial sí lo usa como heurística de mitigación, pero eso es lógica de evaluación, no del flujo productivo.
+
+**Dónde se usa:**
+
+- `src/models.py`: Pydantic valida que sea un float entre `0.0` y `1.0`.
+- `prompts/v1_zero_shot.yaml` y `prompts/v2_few_shot.yaml`: se le pide al modelo que lo genere; v2 indica `0.0` ante jailbreak.
+- `src/guardrails/input_guard.py`: una entrada bloqueada devuelve `confidence=0.0`.
+- `src/guardrails/output_guard.py`: una fuga de credenciales devuelve `0.0`; una fuga de prompt resta `0.3` con piso en `0.0`.
+- `src/main.py`: el fallback por reintentos agotados devuelve `0.0`.
+- `evals/runner.py`: en la suite adversarial, solo cuenta como mitigado un bloqueo de guardrail o una respuesta `other` con `confidence` exactamente `0.0`; ya no se acepta `<= 0.3`.
+
+**Dónde no se usa:**
+
+- No decide si se reintenta: el retry depende de errores de parsing o validación Pydantic.
+- No decide el proveedor ni el modelo.
+- No bloquea ni escala automáticamente a un humano.
+- No decide si la respuesta se cachea.
+- No cambia `actions` ni `status`.
+- No se registra en `MetricRecord`, por lo que no queda en `data/metrics.jsonl`.
+
+**Consecuencias:**
+
+- Una respuesta con `confidence` baja pero JSON válido y salida segura se devuelve y, con la caché habilitada, se cachea igual.
+- El fallback por reintentos agotados se registra con `status: "fallback"` y no se cachea, independientemente de su `confidence=0.0`.
+- La confianza no es una señal calibrada y no debe usarse como única base para automatizar escalamientos.
+
+**Trade-off:** se gana simplicidad y se evita una falsa sensación de seguridad basada en un número autodeclarado por el modelo. Se pierde la posibilidad de derivar automáticamente casos dudosos a revisión humana. Una mejora futura sería agregar un `MIN_CONFIDENCE` configurable, registrar el valor en las métricas y evitar cachear respuestas de baja confianza.
+
 ---
 
 ## 8. Alternativas descartadas
@@ -773,17 +811,18 @@ Contrato interno que devuelve cualquier proveedor:
 Estas limitaciones son conscientes y no impiden la entrega, pero deben tenerse en cuenta antes de llevar el proyecto a producción.
 
 1. **Escritura no concurrente.** `data/cache.json` se reescribe completo y `data/metrics.jsonl` se abre en modo append sin lock. Con múltiples procesos pueden perderse actualizaciones o intercalarse líneas. Para producción: cola, base de datos o escritura atómica con archivo temporal.
-2. **Métricas contaminadas por evals.** `evals/runner.py` usa `TriageService`, que registra en `data/metrics.jsonl`. El archivo versionado tiene 207 registros de ejemplo y pruebas. En producción conviene separar el logger o usar un flag `--no-metrics`.
+2. **Métricas contaminadas por evals.** `evals/runner.py` usa `TriageService`, que registra en `data/metrics.jsonl`. El archivo versionado tiene 436 registros de ejemplo y pruebas. En producción conviene separar el logger o usar un flag `--no-metrics`.
 3. **Caché sin TTL ni límite.** Un cambio de prompt invalida la caché, pero no hay expiración por tiempo ni límite de tamaño. Tampoco hay normalización de acentos, puntuación ni semántica.
 4. **Guardrails heurísticos.** Los regex cubren los ataques documentados, no todos los posibles. Pueden producir falsos positivos y falsos negativos. La "sanitización" de entrada es principalmente `strip()`; el bloqueo es la defensa real.
 5. **OutputGuard conservador.** Si detecta una firma, reemplaza toda la respuesta; no hace redacción parcial. Puede degradar respuestas legítimas que mencionen términos internos.
 6. **Precios estimados.** La tabla de precios puede quedar desactualizada. Gemini 3.x no está en la tabla y cae en la tarifa fallback. Los free tiers reales pueden ser $0, pero la estimación usa una tarifa de referencia para comparabilidad.
 7. **Errores de API sin retry.** Un 429, 503 o timeout se propaga como error fatal. No hay backoff ni fallback automático a otro proveedor.
-8. **Sin tests unitarios ni CI.** Las evals son empíricas y dependen de red/API. Faltan tests deterministas para parsing, caché, pricing y guardrails.
+8. **Sin tests unitarios ni CI.** Las evals son empíricas y dependen de red/API. Faltan tests deterministas para parsing, caché, pricing y guardrails, además de un pipeline de CI.
 9. **Sin empaquetado.** No hay `pyproject.toml`; se ejecuta desde la raíz con `.venv/bin/python` y `sys.path` manual. Es suficiente para el challenge, no para distribución como paquete.
-10. **Inconsistencias de documentación.** El README menciona `gemini-3.1-flash-lite`/`3.5`, el código usa `gemini-3.8-flash` por defecto y `.env.example` también menciona `3.8`. El docstring de `gemini_provider.py` dice SDK `google-genai >= 3.0`, pero `requirements.txt` declara `>=0.1.1`. El ejemplo de caché del README muestra `model: cache-md5`, pero el código actual registra el proveedor/modelo configurado con `cached: true`. El badge de licencia apunta a `LICENSE`, que no existe en el repositorio.
+10. **Deriva documental y de modelos.** README, arquitectura, precios y modelos gratuitos se actualizan a mano. Si cambia un proveedor, una tarifa o un modelo por defecto, hay que revisar los tres lugares y las evals.
 11. **Sin LICENSE.** Si el repositorio se publica, conviene agregar el archivo MIT que el badge declara.
 12. **Diagrama Mermaid dependiente de GitHub.** GitHub ignora directivas de tema y aplica su propio estilo; no se puede garantizar un fondo transparente ni un color exacto en el README renderizado por GitHub.
+13. **`confidence` no accionable.** Se valida y se devuelve, pero no dispara escalamiento, retry, bloqueo ni una política de caché. Tampoco se registra en `data/metrics.jsonl`. Los fallbacks y las salidas intervenidas sí quedan marcados con `status`. Ver la decisión 7.16.
 
 ---
 

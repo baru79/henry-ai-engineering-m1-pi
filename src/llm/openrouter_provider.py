@@ -14,7 +14,8 @@ class OpenRouterProvider(LLMProvider):
     Nota: la disponibilidad y los límites de los modelos :free cambian con el tiempo.
     """
 
-    def get_default_model(self) -> str:
+    @classmethod
+    def get_default_model(cls) -> str:
         return "openrouter/free"
 
     @property

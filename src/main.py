@@ -88,15 +88,23 @@ class TriageService:
 
         sanitized_query = input_check.sanitized_query
 
+        provider_key = self.provider_name.lower().strip()
+        active_model = LLMFactory.resolve_model(provider_key, self.model_name)
+
         # 2. Búsqueda en Caché MD5 (Extra Credit)
         if self.use_cache:
-            cached_response = response_cache.get(sanitized_query, self.prompt_version)
+            cached_response = response_cache.get(
+                sanitized_query,
+                self.prompt_version,
+                provider_key,
+                active_model
+            )
             if cached_response:
                 latency = time.perf_counter() - start_time
                 metric = MetricsLogger.log_request(
                     query=sanitized_query,
-                    provider=self.provider_name,
-                    model=self.model_name,
+                    provider=provider_key,
+                    model=active_model,
                     prompt_tokens=0,
                     completion_tokens=0,
                     latency_seconds=latency,
@@ -111,7 +119,7 @@ class TriageService:
         user_prompt = prompt_template.render_user_prompt(sanitized_query)
 
         # 4. Inicializar Proveedor LLM
-        provider = LLMFactory.create(self.provider_name, self.model_name)
+        provider = LLMFactory.create(provider_key, active_model)
         active_model = provider.model
 
         # Variables de control para el Retry Loop
@@ -145,11 +153,21 @@ class TriageService:
                         f"Por favor responde ÚNICAMENTE con el objeto JSON estricto sin texto adicional."
                     )
             except LLMProviderError as api_err:
-                # Errores irrecuperables de API
+                latency = time.perf_counter() - start_time
+                MetricsLogger.log_request(
+                    query=sanitized_query,
+                    provider=provider.provider_name,
+                    model=active_model,
+                    prompt_tokens=total_p_tokens,
+                    completion_tokens=total_c_tokens,
+                    latency_seconds=latency,
+                    cached=False,
+                    status="error"
+                )
                 raise api_err
 
-        if not final_triage:
-            # Fallback defensivo si se agotaron los reintentos
+        used_fallback = final_triage is None
+        if used_fallback:
             final_triage = TriageResponse(
                 answer="Disculpas, tuvimos un inconveniente técnico al procesar su solicitud. Un agente humano de Nubbix lo atenderá en breve.",
                 confidence=0.0,
@@ -162,16 +180,29 @@ class TriageService:
         final_triage = output_check.sanitized_response
 
         # 6. Almacenar en Caché MD5 si fue exitoso
-        if self.use_cache and output_check.is_safe:
-            response_cache.set(sanitized_query, self.prompt_version, final_triage)
+        if self.use_cache and output_check.is_safe and not used_fallback:
+            response_cache.set(
+                sanitized_query,
+                self.prompt_version,
+                provider.provider_name,
+                active_model,
+                final_triage
+            )
 
         # 7. Registrar Métrica (Observabilidad)
         latency = time.perf_counter() - start_time
-        status_code = "retry_success" if attempt > 1 else "success"
+        if used_fallback:
+            status_code = "fallback"
+        elif not output_check.is_safe:
+            status_code = "output_guarded"
+        elif attempt > 1:
+            status_code = "retry_success"
+        else:
+            status_code = "success"
 
         metric = MetricsLogger.log_request(
             query=sanitized_query,
-            provider=self.provider_name,
+            provider=provider.provider_name,
             model=active_model,
             prompt_tokens=total_p_tokens,
             completion_tokens=total_c_tokens,

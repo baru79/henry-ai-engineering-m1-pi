@@ -33,8 +33,9 @@ class LLMProvider(ABC):
         self.api_key = api_key
         self.model = model or self.get_default_model()
 
+    @classmethod
     @abstractmethod
-    def get_default_model(self) -> str:
+    def get_default_model(cls) -> str:
         """Retorna el modelo por defecto recomendado para este proveedor."""
         pass
 

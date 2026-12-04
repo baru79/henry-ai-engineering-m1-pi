@@ -14,7 +14,8 @@ class GeminiProvider(LLMProvider):
         "gemini-2.0-flash": "gemini-3.8-flash",
     }
 
-    def get_default_model(self) -> str:
+    @classmethod
+    def get_default_model(cls) -> str:
         """Modelo por defecto recomendado para Gemini."""
         return "gemini-3.8-flash"
 

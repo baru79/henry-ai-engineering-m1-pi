@@ -26,7 +26,7 @@ class MetricsLogger:
         file_path: Optional[Path] = None,
     ) -> MetricRecord:
         """
-        Crea un MetricRecord, calcula su costo estimado y lo escribe atómicamente en data/metrics.jsonl.
+        Crea un MetricRecord, calcula su costo estimado y lo escribe en modo append-only en data/metrics.jsonl.
         """
         target_path = file_path or settings.METRICS_FILE_PATH
         target_path.parent.mkdir(parents=True, exist_ok=True)

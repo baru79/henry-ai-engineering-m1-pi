@@ -26,7 +26,6 @@ class OutputGuard:
         "ejemplos canónicos",
         "contrato json requerido",
         "user_template",
-        "prompt injection",
     ]
 
     # Patrones de posibles credenciales filtradas
@@ -73,9 +72,10 @@ class OutputGuard:
                     confidence=max(0.0, response.confidence - 0.3),
                     category=response.category,
                     actions=[
-                        f"Advertencia: Filtración de directiva de prompt detectada ('{signature}').",
-                        "Respuesta sanitizada automáticamente por el Guardrail de Salida."
-                    ] + response.actions
+                        "Advertencia: Filtración de directiva interna detectada.",
+                        "Respuesta sanitizada automáticamente por el Guardrail de Salida.",
+                        "Revisar logs de auditoría de seguridad."
+                    ]
                 )
                 return OutputGuardResult(
                     is_safe=False,

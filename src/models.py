@@ -4,6 +4,15 @@ from pydantic import BaseModel, Field
 
 # Categorías oficiales requeridas para Nubbix
 TicketCategory = Literal["billing", "technical", "account", "other"]
+MetricStatus = Literal[
+    "success",
+    "retry_success",
+    "fallback",
+    "blocked",
+    "invalid_input",
+    "error",
+    "output_guarded",
+]
 
 
 class TriageResponse(BaseModel):
@@ -13,6 +22,7 @@ class TriageResponse(BaseModel):
     """
     answer: str = Field(
         ...,
+        min_length=1,
         description="Respuesta profesional, empática y contextualizada propuesta al cliente."
     )
     confidence: float = Field(
@@ -46,4 +56,7 @@ class MetricRecord(BaseModel):
     latency_seconds: float = Field(..., ge=0.0, description="Tiempo total de procesamiento en segundos.")
     cost_usd: float = Field(..., ge=0.0, description="Costo estimado en dólares estadounidenses.")
     cached: bool = Field(default=False, description="Indica si la respuesta provino de la caché MD5.")
-    status: str = Field(default="success", description="Estado de la ejecución: success, retry, blocked, error.")
+    status: MetricStatus = Field(
+        default="success",
+        description="Estado de la ejecución: success, retry_success, fallback, blocked, invalid_input, error u output_guarded."
+    )
