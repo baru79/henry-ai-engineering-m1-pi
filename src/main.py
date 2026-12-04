@@ -56,12 +56,20 @@ class TriageService:
         data = json.loads(cleaned_json)
         return TriageResponse.model_validate(data)
 
+    def _api_retry_delay(self, retry_number: int, error: LLMProviderError) -> float:
+        """Calcula backoff exponencial, respetando Retry-After y un máximo configurable."""
+        if error.retry_after is not None:
+            delay = error.retry_after
+        else:
+            delay = settings.API_RETRY_BASE_DELAY * (2 ** max(0, retry_number - 1))
+        return max(0.0, min(float(delay), settings.API_RETRY_MAX_DELAY))
+
     def process_ticket(self, raw_query: str) -> Tuple[TriageResponse, MetricRecord]:
         """
         Ejecuta el pipeline completo de triage:
         1. Guardrail de entrada (seguridad y sanitización)
         2. Caché MD5 (optimización para consultas repetitivas)
-        3. Inferencia LLM con reintento automático ante errores de parsing
+        3. Inferencia LLM con reintentos para errores de contrato y errores transitorios de API
         4. Guardrail de salida (prevención de fugas)
         5. Observabilidad (registro en data/metrics.jsonl)
         """
@@ -123,28 +131,57 @@ class TriageService:
         active_model = provider.model
 
         # Variables de control para el Retry Loop
-        attempt = 0
-        max_attempts = settings.MAX_RETRIES + 1
+        parse_attempt = 0
+        max_parse_attempts = settings.MAX_RETRIES + 1
+        api_retry_count = 0
         last_error = ""
+        terminal_api_error: Optional[LLMProviderError] = None
         total_p_tokens = 0
         total_c_tokens = 0
         current_user_prompt = user_prompt
         final_triage: Optional[TriageResponse] = None
 
-        while attempt < max_attempts:
-            attempt += 1
-            try:
-                llm_response: LLMResponse = provider.generate(system_prompt, current_user_prompt)
-                total_p_tokens += llm_response.prompt_tokens
-                total_c_tokens += llm_response.completion_tokens
+        while parse_attempt < max_parse_attempts:
+            parse_attempt += 1
 
-                # Validar contrato JSON con Pydantic
+            # 4.1 Inferencia con reintentos explícitos para errores transitorios de API
+            llm_response: Optional[LLMResponse] = None
+            while llm_response is None and terminal_api_error is None:
+                try:
+                    llm_response = provider.generate(system_prompt, current_user_prompt)
+                except LLMProviderError as api_err:
+                    if api_err.retryable and api_retry_count < settings.API_MAX_RETRIES:
+                        api_retry_count += 1
+                        delay = self._api_retry_delay(api_retry_count, api_err)
+                        status_detail = (
+                            f"HTTP {api_err.status_code}"
+                            if api_err.status_code is not None
+                            else "sin código HTTP"
+                        )
+                        print(
+                            f"[ADVERTENCIA] Error transitorio de API ({status_detail}). "
+                            f"Reintento {api_retry_count}/{settings.API_MAX_RETRIES} "
+                            f"en {delay:.1f}s.",
+                            file=sys.stderr
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    terminal_api_error = api_err
+
+            if llm_response is None:
+                break
+
+            total_p_tokens += llm_response.prompt_tokens
+            total_c_tokens += llm_response.completion_tokens
+
+            # 4.2 Validar contrato JSON con Pydantic
+            try:
                 final_triage = self._parse_and_validate(llm_response.content)
                 break  # Éxito, salir del loop
-
             except (json.JSONDecodeError, ValidationError) as parse_err:
                 last_error = f"Error de contrato/parsing: {str(parse_err)}"
-                if attempt < max_attempts:
+                if parse_attempt < max_parse_attempts:
                     # Retry automático agregando feedback correctivo en el mensaje de usuario
                     current_user_prompt = (
                         f"{user_prompt}\n\n"
@@ -152,27 +189,40 @@ class TriageService:
                         f"Error detectado: {str(parse_err)}\n"
                         f"Por favor responde ÚNICAMENTE con el objeto JSON estricto sin texto adicional."
                     )
-            except LLMProviderError as api_err:
-                latency = time.perf_counter() - start_time
-                MetricsLogger.log_request(
-                    query=sanitized_query,
-                    provider=provider.provider_name,
-                    model=active_model,
-                    prompt_tokens=total_p_tokens,
-                    completion_tokens=total_c_tokens,
-                    latency_seconds=latency,
-                    cached=False,
-                    status="error"
-                )
-                raise api_err
 
         used_fallback = final_triage is None
+        fallback_status = "fallback"
         if used_fallback:
+            if terminal_api_error is not None:
+                error_text = str(terminal_api_error).lower()
+                is_rate_limit = (
+                    terminal_api_error.status_code == 429
+                    or "rate limit" in error_text
+                    or "too many requests" in error_text
+                    or "resource_exhausted" in error_text
+                )
+                fallback_status = "rate_limited" if is_rate_limit else "api_error"
+                failure_reason = "límite de uso" if is_rate_limit else "error de API"
+                status_detail = (
+                    f"HTTP {terminal_api_error.status_code}"
+                    if terminal_api_error.status_code is not None
+                    else "sin código HTTP"
+                )
+                fallback_action = (
+                    f"Revisar {failure_reason} en {active_model}: "
+                    f"{status_detail}. {str(terminal_api_error)[:240]}"
+                )
+            else:
+                fallback_action = (
+                    f"Revisar fallo recurrente de parsing JSON en modelo "
+                    f"{active_model}: {last_error}"
+                )
+
             final_triage = TriageResponse(
                 answer="Disculpas, tuvimos un inconveniente técnico al procesar su solicitud. Un agente humano de Nubbix lo atenderá en breve.",
                 confidence=0.0,
                 category="other",
-                actions=[f"Revisar fallo recurrente de parsing JSON en modelo {active_model}: {last_error}"]
+                actions=[fallback_action]
             )
 
         # 5. Guardrail de Salida
@@ -192,10 +242,10 @@ class TriageService:
         # 7. Registrar Métrica (Observabilidad)
         latency = time.perf_counter() - start_time
         if used_fallback:
-            status_code = "fallback"
+            status_code = fallback_status
         elif not output_check.is_safe:
             status_code = "output_guarded"
-        elif attempt > 1:
+        elif parse_attempt > 1 or api_retry_count > 0:
             status_code = "retry_success"
         else:
             status_code = "success"
@@ -281,9 +331,17 @@ def main():
         print(
             f"\n[Métricas] Proveedor: {metric.provider} | Modelo: {metric.model} | "
             f"Latencia: {metric.latency_seconds:.3f}s | Tokens: {metric.total_tokens} | "
-            f"Costo est.: ${metric.cost_usd:.6f} USD | Caché: {metric.cached}",
+            f"Costo est.: ${metric.cost_usd:.6f} USD | Caché: {metric.cached} | "
+            f"Estado: {metric.status}",
             file=sys.stderr
         )
+
+        if metric.status in ("fallback", "rate_limited", "api_error"):
+            print(
+                "[ADVERTENCIA] Se devolvió una respuesta de fallback; "
+                "la solicitud no se perdió y puede reintentarse más tarde.",
+                file=sys.stderr
+            )
 
     except Exception as e:
         print(f"\n[ERROR FATAL]: {str(e)}", file=sys.stderr)

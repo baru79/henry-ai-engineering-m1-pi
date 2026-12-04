@@ -33,6 +33,8 @@ class OpenRouterProvider(LLMProvider):
         client = OpenAI(
             base_url="https://openrouter.ai/api/v1",
             api_key=self.api_key,
+            timeout=self.timeout,
+            max_retries=0,
             default_headers={
                 "HTTP-Referer": "https://nubbix.ai",
                 "X-Title": "Nubbix Triage AI"

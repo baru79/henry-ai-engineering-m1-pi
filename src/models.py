@@ -8,6 +8,8 @@ MetricStatus = Literal[
     "success",
     "retry_success",
     "fallback",
+    "rate_limited",
+    "api_error",
     "blocked",
     "invalid_input",
     "error",
@@ -58,5 +60,5 @@ class MetricRecord(BaseModel):
     cached: bool = Field(default=False, description="Indica si la respuesta provino de la caché MD5.")
     status: MetricStatus = Field(
         default="success",
-        description="Estado de la ejecución: success, retry_success, fallback, blocked, invalid_input, error u output_guarded."
+        description="Estado de la ejecución: success, retry_success, fallback, rate_limited, api_error, blocked, invalid_input, error u output_guarded."
     )

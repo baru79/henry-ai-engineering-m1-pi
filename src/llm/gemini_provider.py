@@ -34,7 +34,13 @@ class GeminiProvider(LLMProvider):
             from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=self.api_key)
+            client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(
+                    timeout=int(self.timeout * 1000),
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
             response = client.models.generate_content(
                 model=normalized_model,
                 contents=user_prompt,
@@ -61,5 +67,3 @@ class GeminiProvider(LLMProvider):
             raise LLMProviderError(
                 "No se encontró el SDK de Gemini. Instalá: pip install google-genai"
             )
-        except Exception as e:
-            raise LLMProviderError(f"Error al llamar a Gemini API: {str(e)}") from e

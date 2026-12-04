@@ -26,7 +26,11 @@ class GroqProvider(LLMProvider):
                 "La librería 'groq' no está instalada. Ejecutá: pip install groq"
             )
 
-        client = Groq(api_key=self.api_key)
+        client = Groq(
+            api_key=self.api_key,
+            timeout=self.timeout,
+            max_retries=0,
+        )
 
         response = client.chat.completions.create(
             model=self.model,

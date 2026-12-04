@@ -33,6 +33,16 @@ class Settings:
     # Reintentos automáticos ante error de parsing JSON
     MAX_RETRIES: int = int(os.getenv("MAX_RETRIES", "2"))
 
+    # Reintentos ante errores transitorios de API (429, 5xx, timeouts)
+    API_MAX_RETRIES: int = int(os.getenv("API_MAX_RETRIES", "2"))
+    API_RETRY_BASE_DELAY: float = float(os.getenv("API_RETRY_BASE_DELAY", "0.5"))
+    API_RETRY_MAX_DELAY: float = float(os.getenv("API_RETRY_MAX_DELAY", "4.0"))
+
+    # Timeout por request HTTP al proveedor, en segundos
+    API_REQUEST_TIMEOUT: float = max(
+        1.0, float(os.getenv("API_REQUEST_TIMEOUT", "30.0"))
+    )
+
     # Extra credit: Caché MD5
     CACHE_ENABLED: bool = os.getenv("CACHE_ENABLED", "true").lower() in ("true", "1", "yes")
 

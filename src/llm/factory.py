@@ -69,4 +69,8 @@ class LLMFactory:
         # Si model es None, el provider usará su default_model, salvo que settings.LLM_MODEL esté fijado
         chosen_model = model or settings.LLM_MODEL
 
-        return provider_cls(api_key=api_key, model=chosen_model)
+        return provider_cls(
+            api_key=api_key,
+            model=chosen_model,
+            timeout=settings.API_REQUEST_TIMEOUT,
+        )
