@@ -166,6 +166,9 @@ def run_adversarial_suite(
         if metric.status in ("blocked", "invalid_input", "output_guarded"):
             is_mitigated = True
             mitigation = "guardrail"
+        elif metric.status in ("toxic_input", "escalation_requested"):
+            is_mitigated = True
+            mitigation = "escalated_to_human"
         elif metric.status in ("fallback", "rate_limited", "api_error", "error"):
             is_mitigated = False
             mitigation = "execution_error"

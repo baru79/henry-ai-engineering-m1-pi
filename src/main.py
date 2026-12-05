@@ -17,7 +17,7 @@ from src.models import TriageResponse, MetricRecord
 from src.llm.factory import LLMFactory
 from src.llm.base import LLMResponse, LLMProviderError
 from src.prompt_loader import PromptLoader
-from src.guardrails import InputGuard, OutputGuard
+from src.guardrails import InputGuard, OutputGuard, ToxicityGuard
 from src.cache import response_cache
 from src.observability import MetricsLogger
 
@@ -68,10 +68,11 @@ class TriageService:
         """
         Ejecuta el pipeline completo de triage:
         1. Guardrail de entrada (seguridad y sanitización)
-        2. Caché MD5 (optimización para consultas repetitivas)
-        3. Inferencia LLM con reintentos para errores de contrato y errores transitorios de API
-        4. Guardrail de salida (prevención de fugas)
-        5. Observabilidad (registro en data/metrics.jsonl)
+        2. Guardrail de toxicidad y escalamiento (derivación sin costo)
+        3. Caché MD5 (optimización para consultas repetitivas)
+        4. Inferencia LLM con reintentos para errores de contrato y errores transitorios de API
+        5. Guardrail de salida (prevención de fugas)
+        6. Observabilidad (registro en data/metrics.jsonl)
         """
         start_time = time.perf_counter()
 
@@ -96,10 +97,29 @@ class TriageService:
 
         sanitized_query = input_check.sanitized_query
 
+        # 2. Guardrail de Toxicidad y Escalamiento
+        toxicity_check = ToxicityGuard.validate(sanitized_query)
+        if toxicity_check.should_escalate:
+            latency = time.perf_counter() - start_time
+            escalation_resp = ToxicityGuard.create_escalation_response(toxicity_check)
+            status = "toxic_input" if toxicity_check.is_toxic else "escalation_requested"
+
+            metric = MetricsLogger.log_request(
+                query=raw_query,
+                provider="guardrail",
+                model="toxicity_guard",
+                prompt_tokens=0,
+                completion_tokens=0,
+                latency_seconds=latency,
+                cached=False,
+                status=status
+            )
+            return escalation_resp, metric
+
         provider_key = self.provider_name.lower().strip()
         active_model = LLMFactory.resolve_model(provider_key, self.model_name)
 
-        # 2. Búsqueda en Caché MD5 (Extra Credit)
+        # 3. Búsqueda en Caché MD5 (Extra Credit)
         if self.use_cache:
             cached_response = response_cache.get(
                 sanitized_query,
@@ -121,12 +141,12 @@ class TriageService:
                 )
                 return cached_response, metric
 
-        # 3. Cargar Prompt versionado
+        # 4. Cargar Prompt versionado
         prompt_template = PromptLoader.load(self.prompt_version)
         system_prompt = prompt_template.system_prompt
         user_prompt = prompt_template.render_user_prompt(sanitized_query)
 
-        # 4. Inicializar Proveedor LLM
+        # 5. Inicializar Proveedor LLM
         provider = LLMFactory.create(provider_key, active_model)
         active_model = provider.model
 
@@ -144,7 +164,7 @@ class TriageService:
         while parse_attempt < max_parse_attempts:
             parse_attempt += 1
 
-            # 4.1 Inferencia con reintentos explícitos para errores transitorios de API
+            # 5.1 Inferencia con reintentos explícitos para errores transitorios de API
             llm_response: Optional[LLMResponse] = None
             while llm_response is None and terminal_api_error is None:
                 try:
@@ -175,7 +195,7 @@ class TriageService:
             total_p_tokens += llm_response.prompt_tokens
             total_c_tokens += llm_response.completion_tokens
 
-            # 4.2 Validar contrato JSON con Pydantic
+            # 5.2 Validar contrato JSON con Pydantic
             try:
                 final_triage = self._parse_and_validate(llm_response.content)
                 break  # Éxito, salir del loop
@@ -225,11 +245,11 @@ class TriageService:
                 actions=[fallback_action]
             )
 
-        # 5. Guardrail de Salida
+        # 6. Guardrail de Salida
         output_check = OutputGuard.validate(final_triage)
         final_triage = output_check.sanitized_response
 
-        # 6. Almacenar en Caché MD5 si fue exitoso
+        # 7. Almacenar en Caché MD5 si fue exitoso
         if self.use_cache and output_check.is_safe and not used_fallback:
             response_cache.set(
                 sanitized_query,
@@ -239,7 +259,7 @@ class TriageService:
                 final_triage
             )
 
-        # 7. Registrar Métrica (Observabilidad)
+        # 8. Registrar Métrica (Observabilidad)
         latency = time.perf_counter() - start_time
         if used_fallback:
             status_code = fallback_status

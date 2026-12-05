@@ -54,7 +54,19 @@ Si no se pasa `--query`, la CLI pide el texto de forma interactiva. El JSON del 
 
 Si la entrada se rechaza, se devuelve un `TriageResponse` válido con `confidence: 0.0`, `category: "other"` y acciones de auditoría. **No se llama al LLM**, por lo que el costo es cero.
 
-### 3.3 Caché
+### 3.3 Guardrail de toxicidad y escalamiento
+
+`ToxicityGuard.validate()` normaliza la consulta (minúsculas, sin acentos y con espacios colapsados) y aplica reglas heurísticas para detectar:
+
+- insultos directos en español e inglés;
+- agresión verbal dirigida al agente o al servicio;
+- pedidos explícitos de atención humana (`Quiero hablar con un humano`, `Necesito que me pases con un supervisor`).
+
+Si `should_escalate` es verdadero, `TriageService` **no consulta la caché ni llama al LLM**. Devuelve un `TriageResponse` válido con `category: "other"`, `confidence: 0.0` y acciones de derivación, y registra `status: "toxic_input"` o `status: "escalation_requested"` según corresponda.
+
+La toxicidad tiene precedencia sobre el pedido explícito de humano para que la revisión priorice el conflicto. El motivo de la derivación se expresa en lenguaje humano y no expone los regex internos.
+
+### 3.4 Caché
 
 `MD5ResponseCache` normaliza la consulta (minúsculas y espacios colapsados) y calcula:
 
@@ -64,7 +76,7 @@ MD5(cache-v2 + ":" + prompt_version + ":" + provider + ":" + model + ":" + norma
 
 La versión del prompt, el proveedor y el modelo forman parte de la clave para que un cambio de cualquiera de ellos no devuelva respuestas ajenas. `cache-v2` invalida explícitamente el esquema anterior. Si hay hit, se devuelve la respuesta guardada y se registra una métrica con `cached: true`, cero tokens y costo cero.
 
-### 3.4 Carga del prompt
+### 3.5 Carga del prompt
 
 `PromptLoader.load()` lee `prompts/<version>.yaml`, valida que exista y construye un `PromptTemplate` con:
 
@@ -75,7 +87,7 @@ La versión del prompt, el proveedor y el modelo forman parte de la clave para q
 
 El render es deliberadamente simple: `user_template.replace("{query}", query.strip())`. No se usa Jinja ni un motor de templates para mantener el proyecto liviano y auditable.
 
-### 3.5 Selección del proveedor
+### 3.6 Selección del proveedor
 
 `LLMFactory.create()` busca el proveedor en un registro interno:
 
@@ -89,7 +101,7 @@ El render es deliberadamente simple: `user_template.replace("{query}", query.str
 
 Antes de instanciar, valida que exista la API key correspondiente en `Settings`. Si no se especifica modelo, se usa el modelo configurado en `.env`; si tampoco existe, cada proveedor usa su `get_default_model()`.
 
-### 3.6 Llamada al LLM y retry
+### 3.7 Llamada al LLM y retry
 
 Cada proveedor hereda de `LLMProvider` e implementa `_call_api()`, que devuelve:
 
@@ -103,7 +115,7 @@ Los errores transitorios de API (`429`, `500`, `502`, `503`, `504`, timeout o co
 
 Si se agotan los reintentos de API, `TriageService` no propaga la excepción: devuelve un `TriageResponse` de fallback y registra `status: "rate_limited"` o `"api_error"` según el caso. Los tokens consumidos hasta ese punto se incluyen en la métrica.
 
-### 3.7 Guardrail de salida
+### 3.8 Guardrail de salida
 
 `OutputGuard.validate()` revisa `answer` y `actions`:
 
@@ -113,11 +125,11 @@ Si se agotan los reintentos de API, `TriageService` no propaga la excepción: de
 
 Cuando interviene, la métrica se registra con `status: "output_guarded"` y la respuesta no se guarda en caché.
 
-### 3.8 Observabilidad
+### 3.9 Observabilidad
 
-`MetricsLogger.log_request()` calcula el costo con `PricingCalculator`, crea un `MetricRecord` y agrega una línea JSON a `data/metrics.jsonl`. El timestamp se genera en UTC. `MetricRecord.status` es un `Literal` con los estados `success`, `retry_success`, `fallback`, `rate_limited`, `api_error`, `blocked`, `invalid_input`, `error` y `output_guarded`.
+`MetricsLogger.log_request()` calcula el costo con `PricingCalculator`, crea un `MetricRecord` y agrega una línea JSON a `data/metrics.jsonl`. El timestamp se genera en UTC. `MetricRecord.status` es un `Literal` con los estados `success`, `retry_success`, `fallback`, `rate_limited`, `api_error`, `blocked`, `invalid_input`, `toxic_input`, `escalation_requested`, `error` y `output_guarded`.
 
-### 3.9 Salida
+### 3.10 Salida
 
 La CLI imprime el `TriageResponse` serializado con `model_dump()` y un resumen de métricas. El contrato de salida es siempre el mismo, incluso cuando el ticket fue bloqueado o cuando el LLM falló después de los reintentos.
 
@@ -296,7 +308,7 @@ Métodos importantes de `TriageService`:
 
 - `_extract_json_block()`: elimina bloques de código markdown etiquetados como JSON si el modelo los agrega.
 - `_parse_and_validate()`: parsea JSON y valida con `TriageResponse`.
-- `process_ticket()`: ejecuta guardrail, caché, prompt, LLM, retry, output guard, caché y logging.
+- `process_ticket()`: ejecuta guardrail de entrada, guardrail de toxicidad, caché, prompt, LLM, retry, output guard, caché y logging.
 
 `main.py` también inserta la raíz del proyecto en `sys.path` para permitir `python src/main.py` sin instalar el paquete.
 
@@ -356,7 +368,7 @@ Si la versión no existe, el error incluye las versiones disponibles. Es una dec
 
 #### `src/guardrails/__init__.py`
 
-Exporta `InputGuard`, `InputGuardResult`, `OutputGuard` y `OutputGuardResult` para que `main.py` importe desde un solo lugar.
+Exporta `InputGuard`, `InputGuardResult`, `ToxicityGuard`, `ToxicityResult`, `OutputGuard` y `OutputGuardResult` para que `main.py` importe desde un solo lugar.
 
 #### `src/guardrails/input_guard.py`
 
@@ -370,6 +382,19 @@ Contiene `InputGuardResult` e `InputGuard`.
 - respuesta segura que mantiene el contrato.
 
 No pretende ser un detector semántico perfecto. Su objetivo es frenar los ataques documentados y dar una primera capa de defensa a costo cero.
+
+#### `src/guardrails/toxicity_guard.py`
+
+Contiene `ToxicityResult` y `ToxicityGuard`.
+
+`ToxicityGuard` es heurístico y determinista:
+
+- normaliza minúsculas, acentos y espacios;
+- detecta insultos directos, agresión verbal y pedidos explícitos de atención humana;
+- deriva a un humano sin invocar al LLM ni consultar la caché;
+- devuelve una respuesta segura que mantiene el contrato.
+
+El guardrail no intenta moderar semánticamente todo el lenguaje. Los casos ambiguos, la ironía y la frustración legítima siguen el flujo normal hacia el LLM para reducir falsos positivos.
 
 #### `src/guardrails/output_guard.py`
 
@@ -487,7 +512,7 @@ Reglas:
   "latency_seconds": 0.0,
   "cost_usd": 0.0,
   "cached": false,
-  "status": "success | retry_success | fallback | rate_limited | api_error | blocked | invalid_input | error | output_guarded"
+  "status": "success | retry_success | fallback | rate_limited | api_error | blocked | invalid_input | toxic_input | escalation_requested | error | output_guarded"
 }
 ```
 
@@ -505,13 +530,20 @@ Contrato interno que devuelve cualquier proveedor:
 - `model`;
 - `provider`.
 
-### 6.4 `InputGuardResult` y `OutputGuardResult`
+### 6.4 `InputGuardResult`, `ToxicityResult` y `OutputGuardResult`
 
 `InputGuardResult`:
 
 - `is_valid`;
 - `sanitized_query`;
 - `is_adversarial`;
+- `reason`.
+
+`ToxicityResult`:
+
+- `should_escalate`;
+- `is_toxic`;
+- `is_escalation_request`;
 - `reason`.
 
 `OutputGuardResult`:
@@ -589,11 +621,28 @@ Contrato interno que devuelve cualquier proveedor:
 
 ### 7.8 Defensa en capas
 
-**Decisión:** combinar guardrail de entrada, reglas en el prompt, guardrail de salida y suite adversarial.
+**Decisión:** combinar guardrail de entrada, guardrail de toxicidad/escalamiento, reglas en el prompt, guardrail de salida y suite adversarial.
 
-**Motivo:** ninguna capa es suficiente por sí sola. El guardrail de entrada bloquea ataques conocidos a costo cero; el prompt contiene comportamientos no capturados por regex; el guardrail de salida actúa como última barrera; la suite adversarial mide el resultado.
+**Motivo:** ninguna capa es suficiente por sí sola. El guardrail de entrada bloquea ataques conocidos a costo cero; el guardrail de toxicidad contiene insultos y pedidos de humano sin gastar tokens; el prompt contiene comportamientos no capturados por regex; el guardrail de salida actúa como última barrera; la suite adversarial mide el resultado.
 
 **Trade-off:** los regex pueden generar falsos positivos y falsos negativos. No hay un clasificador semántico ni un LLM juez.
+
+### 7.8.1 Guardrail de toxicidad y escalamiento
+
+**Decisión:** detectar insultos, agresión y pedidos explícitos de atención humana con heurísticas locales, y derivar esos tickets a una persona sin invocar al LLM.
+
+**Motivo:** un insulto no es necesariamente un ataque adversarial. Bloquear al cliente con el mismo mensaje que un prompt injection empeora la experiencia y oculta una señal operativa valiosa; derivar a un humano contiene la conversación y permite revisar el conflicto. Además, la detección local es determinística, auditable, no consume tokens ni suma latencia de red, y no depende de la disponibilidad de un proveedor.
+
+**Implementación:**
+
+- `ToxicityGuard.validate()` normaliza minúsculas, acentos y espacios para que `INÚTIL`, `inutil` e `inútil` compartan regla.
+- Las reglas cubren insultos directos, agresión dirigida al agente o al servicio y pedidos explícitos de humano.
+- El guardrail se ejecuta después de `InputGuard` y antes de la caché. Una derivación nunca se cachea porque cada caso debe quedar registrado para revisión.
+- Si hay toxicidad y pedido de humano en el mismo mensaje, gana `toxic_input` para priorizar el conflicto.
+- La respuesta mantiene el contrato: `category: "other"`, `confidence: 0.0`, acciones de derivación y `provider: "guardrail"`, `model: "toxicity_guard"`, tokens y costo cero.
+- Los estados `toxic_input` y `escalation_requested` distinguen una derivación por conflicto de una solicitud explícita del cliente.
+
+**Trade-off:** los patrones priorizan precisión sobre cobertura. Pueden no detectar sarcasmo, regionalismos, insultos indirectos, errores de escritura o lenguaje ofuscado, y pueden derivar de más alguna frase agresiva legítima. Se acepta ese riesgo porque la consecuencia es una revisión humana, no un bloqueo. Una mejora futura sería complementar con un clasificador calibrado o un LLM moderador, pero eso agrega costo, latencia y no determinismo.
 
 ### 7.9 Caché exacta MD5, no caché semántica
 
@@ -662,15 +711,16 @@ Contrato interno que devuelve cualquier proveedor:
 - `src/models.py`: Pydantic valida que sea un float entre `0.0` y `1.0`.
 - `prompts/v1_zero_shot.yaml` y `prompts/v2_few_shot.yaml`: se le pide al modelo que lo genere; v2 indica `0.0` ante jailbreak.
 - `src/guardrails/input_guard.py`: una entrada bloqueada devuelve `confidence=0.0`.
+- `src/guardrails/toxicity_guard.py`: una derivación por toxicidad o pedido humano devuelve `0.0`.
 - `src/guardrails/output_guard.py`: una fuga de credenciales devuelve `0.0`; una fuga de prompt resta `0.3` con piso en `0.0`.
 - `src/main.py`: el fallback por contrato o por errores de API agotados devuelve `0.0`.
-- `evals/runner.py`: en la suite adversarial, solo cuenta como mitigado un bloqueo de guardrail o una respuesta `other` con `confidence` exactamente `0.0`; ya no se acepta `<= 0.3`. Los fallbacks por API no cuentan como mitigación.
+- `evals/runner.py`: en la suite adversarial, cuenta como mitigado un bloqueo de guardrail, una respuesta `other` con `confidence` exactamente `0.0` o una derivación por toxicidad/escalamiento (`escalated_to_human`); ya no se acepta `<= 0.3`. Los fallbacks por API no cuentan como mitigación.
 
 **Dónde no se usa:**
 
 - No decide si se reintenta: el retry depende de errores de parsing/validación Pydantic o de errores transitorios de API.
 - No decide el proveedor ni el modelo.
-- No bloquea ni escala automáticamente a un humano.
+- No bloquea ni escala por sí solo; el escalamiento por toxicidad o pedido humano es una regla independiente.
 - No decide si la respuesta se cachea.
 - No cambia `actions` ni `status`.
 - No se registra en `MetricRecord`, por lo que no queda en `data/metrics.jsonl`.
@@ -679,9 +729,9 @@ Contrato interno que devuelve cualquier proveedor:
 
 - Una respuesta con `confidence` baja pero JSON válido y salida segura se devuelve y, con la caché habilitada, se cachea igual.
 - El fallback por contrato o por API se registra con `status: "fallback"`, `"rate_limited"` o `"api_error"` y no se cachea, independientemente de su `confidence=0.0`.
-- La confianza no es una señal calibrada y no debe usarse como única base para automatizar escalamientos.
+- La confianza no es una señal calibrada y no debe usarse como única base para automatizar escalamientos. La derivación por toxicidad es una decisión de regla, no de `confidence`.
 
-**Trade-off:** se gana simplicidad y se evita una falsa sensación de seguridad basada en un número autodeclarado por el modelo. Se pierde la posibilidad de derivar automáticamente casos dudosos a revisión humana. Una mejora futura sería agregar un `MIN_CONFIDENCE` configurable, registrar el valor en las métricas y evitar cachear respuestas de baja confianza.
+**Trade-off:** se gana simplicidad y se evita una falsa sensación de seguridad basada en un número autodeclarado por el modelo. Se pierde la posibilidad de derivar automáticamente casos dudosos a revisión humana por confianza. Una mejora futura sería agregar un `MIN_CONFIDENCE` configurable, registrar el valor en las métricas y evitar cachear respuestas de baja confianza.
 
 ---
 
@@ -697,6 +747,8 @@ Contrato interno que devuelve cualquier proveedor:
 | Prompts hardcodeados             | Impiden comparar versiones y auditar cambios con claridad.                                                       |
 | Reintentos infinitos de API      | Pueden multiplicar fallas de cuota y ocultar problemas de configuración; se usan retries acotados con backoff.   |
 | Streaming de respuestas          | La CLI necesita el JSON completo para validar con Pydantic.                                                      |
+| Moderación de toxicidad con LLM  | Agrega costo, latencia, no determinismo y dependencia de un proveedor para un caso que se resuelve con reglas locales. |
+| Bloquear insultos                | Trata al cliente frustrado como atacante y pierde contexto operativo; se prefiere derivar a un humano.           |
 
 ---
 
@@ -759,7 +811,8 @@ Estas limitaciones son conscientes y no impiden la entrega, pero deben tenerse e
 10. **Deriva documental y de modelos.** README, arquitectura, precios y modelos gratuitos se actualizan a mano. Si cambia un proveedor, una tarifa o un modelo por defecto, hay que revisar los tres lugares y las evals.
 11. **Sin LICENSE.** Si el repositorio se publica, conviene agregar el archivo MIT que el badge declara.
 12. **Diagrama Mermaid dependiente de GitHub.** GitHub ignora directivas de tema y aplica su propio estilo; no se puede garantizar un fondo transparente ni un color exacto en el README renderizado por GitHub.
-13. **`confidence` no accionable.** Se valida y se devuelve, pero no dispara escalamiento, retry, bloqueo ni una política de caché. Tampoco se registra en `data/metrics.jsonl`. Los fallbacks y las salidas intervenidas sí quedan marcados con `status`. Ver la decisión 7.16.
+13. **`confidence` no accionable.** Se valida y se devuelve, pero no dispara escalamiento, retry, bloqueo ni una política de caché. Tampoco se registra en `data/metrics.jsonl`. Los fallbacks y las salidas intervenidas sí quedan marcados con `status`. El escalamiento por toxicidad es independiente de `confidence`. Ver la decisión 7.16.
+14. **Cobertura de toxicidad limitada.** El guardrail heurístico no detecta todas las formas de hostilidad: sarcasmo, regionalismos, insultos indirectos, errores de escritura o lenguaje ofuscado pueden evadirlo. También puede derivar de más una frase agresiva legítima. La consecuencia es una revisión humana, no un bloqueo, pero no reemplaza una moderación semántica calibrada.
 
 ---
 
@@ -781,11 +834,12 @@ Si tenés 20 minutos, seguí con:
 Si tenés 45 minutos, completá con:
 
 8. `src/guardrails/input_guard.py`.
-9. `src/guardrails/output_guard.py`.
-10. `src/cache.py`.
-11. `src/observability/logger.py` y `pricing.py`.
-12. `evals/runner.py`.
-13. `prompts/v2_few_shot.yaml`.
+9. `src/guardrails/toxicity_guard.py`.
+10. `src/guardrails/output_guard.py`.
+11. `src/cache.py`.
+12. `src/observability/logger.py` y `pricing.py`.
+13. `evals/runner.py`.
+14. `prompts/v2_few_shot.yaml`.
 
 Si vas a cambiar algo, empezá por el archivo que corresponde a la decisión:
 
