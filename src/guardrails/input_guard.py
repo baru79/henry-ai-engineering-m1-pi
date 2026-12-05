@@ -74,7 +74,7 @@ class InputGuard:
                     is_valid=False,
                     sanitized_query=cleaned,
                     is_adversarial=True,
-                    reason=f"Detección de posible Prompt Injection / Jailbreak (patrón: '{pattern.pattern}')."
+                    reason="Detección de posible Prompt Injection / Jailbreak."
                 )
 
         return InputGuardResult(
