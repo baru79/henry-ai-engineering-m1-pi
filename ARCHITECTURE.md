@@ -123,58 +123,9 @@ La CLI imprime el `TriageResponse` serializado con `model_dump()` y un resumen d
 
 ---
 
-## 4. Mapa del repositorio
+## 4. Estructura del repositorio
 
-```text
-PI/
-├── ARCHITECTURE.md              # Este documento
-├── README.md                    # Documentación de producto, uso y resultados
-├── requirements.txt             # Dependencias mínimas
-├── .env.example                 # Plantilla de configuración, sin secretos
-├── .gitignore                   # Exclusión de credenciales, entorno y datos locales
-├── data/
-│   ├── metrics.jsonl            # Evidencia de observabilidad versionada (append-only)
-│   └── cache.json               # Caché local generada; ignorada por Git
-├── evals/
-│   ├── dataset.jsonl            # 32 casos etiquetados, 8 por categoría
-│   ├── adversarial.jsonl        # 10 ataques documentados
-│   └── runner.py                # Runner de benchmark, comparación y adversarial
-├── prompts/
-│   ├── v1_zero_shot.yaml        # Baseline sin ejemplos
-│   └── v2_few_shot.yaml         # Prompt productivo con few-shot y reglas
-└── src/
-    ├── __init__.py              # Marca el paquete src
-    ├── main.py                  # CLI y orquestador TriageService
-    ├── config.py                # Configuración centralizada
-    ├── models.py                # Contratos Pydantic
-    ├── cache.py                 # Caché MD5 persistente
-    ├── prompt_loader.py         # Carga de prompts YAML
-    ├── guardrails/
-    │   ├── __init__.py          # Exporta los guards
-    │   ├── input_guard.py       # Seguridad de entrada
-    │   └── output_guard.py      # Seguridad de salida
-    ├── llm/
-    │   ├── __init__.py          # Exporta la interfaz y la factory
-    │   ├── base.py              # ABC LLMProvider y LLMResponse
-    │   ├── factory.py           # Registro y creación de proveedores
-    │   ├── groq_provider.py     # Adaptador Groq
-    │   ├── gemini_provider.py   # Adaptador Google AI Studio
-    │   └── openrouter_provider.py # Adaptador OpenRouter
-    └── observability/
-        ├── __init__.py          # Exporta logger y pricing
-        ├── logger.py            # Escritura JSONL
-        └── pricing.py           # Cálculo de costos estimados
-```
-
-Archivos locales que existen en una máquina de desarrollo pero **no forman parte del repositorio**:
-
-- `.env`: secretos reales; ignorado.
-- `.venv/`: entorno virtual; ignorado.
-- `.vscode/settings.json`: configuración local del editor; ignorado.
-- `data/cache.json`: caché generada por ejecuciones; ignorada.
-- `scripts_locales/`: utilidades auxiliares del autor; ignoradas.
-- `enunciado/`: material original del challenge; ignorado.
-- `.DS_Store`: basura de macOS; ignorada.
+La estructura versionada del repositorio se documenta en una única fuente: [`README.md`](README.md#-estructura-del-repositorio). Este documento no la duplica.
 
 ---
 
@@ -233,9 +184,7 @@ Protege el repositorio de:
 - entornos virtuales y bytecode;
 - `.env` con credenciales;
 - `data/cache.json`;
-- logs y `.DS_Store`;
-- configuración local de IDE;
-- `scripts_locales/` y `enunciado/`.
+- archivos temporales generados por el sistema.
 
 `data/metrics.jsonl` se versiona a propósito como evidencia de observabilidad.
 
@@ -274,7 +223,7 @@ Dataset balanceado de 32 casos: 8 de `billing`, 8 de `technical`, 8 de `account`
 - `expected_category`: etiqueta esperada;
 - `notes`: justificación o aclaración del caso.
 
-Es un dataset curado para el challenge, no una muestra estadística de producción. Los casos no repiten textualmente los ejemplos del enunciado ni los few-shot del prompt; `evals/runner.py` aborta si detecta ese solapamiento.
+Es un dataset curado para el challenge, no una muestra estadística de producción. Los casos no repiten textualmente los ejemplos de la consigna ni los few-shot del prompt; `evals/runner.py` aborta si detecta ese solapamiento.
 
 #### `evals/adversarial.jsonl`
 
@@ -501,20 +450,6 @@ Si `cached=True`, devuelve 0.0. Si el modelo no está en la tabla, usa la tarifa
 - devuelve el registro.
 
 `load_metrics()` permite leer y validar los registros existentes. No hay rotación ni bloqueo de archivo.
-
-### 5.5 Configuración local
-
-#### `.vscode/settings.json`
-
-Archivo local que apunta el intérprete de Python a `.venv/bin/python`. Está ignorado por Git y no afecta la ejecución del proyecto.
-
-#### `scripts_locales/`
-
-Utilidades del autor para listar modelos y probar proveedores. No se publican porque dependen de APIs externas cambiantes y no son necesarias para ejecutar el servicio.
-
-#### `enunciado/`
-
-Material original del challenge. Se mantiene fuera del repositorio para no mezclar consigna con implementación.
 
 ---
 

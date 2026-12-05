@@ -101,25 +101,25 @@ PI/
 │   ├── adversarial.jsonl     # 10 casos maliciosos documentados (Prompt Injection, Jailbreak, etc.)
 │   └── runner.py             # Script ejecutable de evaluación empírica y benchmark comparativo
 └── src/
-    ├── __init__.py
+    ├── __init__.py           # Marca el paquete src
     ├── main.py               # CLI principal y servicio orquestador TriageService
     ├── config.py             # Configuración centralizada y validación con python-dotenv
     ├── models.py             # Esquemas Pydantic del contrato (TriageResponse, MetricRecord)
     ├── cache.py              # Extra Credit: Caché persistente basada en Hash MD5
     ├── prompt_loader.py      # Carga y renderizado dinámico de templates YAML
     ├── guardrails/
-    │   ├── __init__.py
+    │   ├── __init__.py       # Exporta los guardrails
     │   ├── input_guard.py    # Guardrail de entrada: sanitización y detección heurística de ataques
     │   └── output_guard.py   # Guardrail de salida: prevención de fugas de prompt y credenciales
     ├── llm/
-    │   ├── __init__.py
+    │   ├── __init__.py       # Exporta la interfaz y la factory
     │   ├── base.py           # Abstracción base LLMProvider (ABC) y LLMResponse unificado
     │   ├── factory.py        # Patrón Factory para instanciación desacoplada
     │   ├── groq_provider.py  # Adaptador Groq Cloud (openai/gpt-oss-120b)
-    │   ├── gemini_provider.py# Adaptador Google AI Studio (modelo configurable; recomendado: gemini-3.8-flash)
+    │   ├── gemini_provider.py # Adaptador Google AI Studio (modelo configurable; recomendado: gemini-3.8-flash)
     │   └── openrouter_provider.py # Adaptador OpenRouter (openrouter/free)
     └── observability/
-        ├── __init__.py
+        ├── __init__.py       # Exporta logger y pricing
         ├── pricing.py        # Fórmulas de cálculo de costos en USD según tokens
         └── logger.py         # Escritura append-only en data/metrics.jsonl
 ```
